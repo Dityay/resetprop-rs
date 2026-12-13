@@ -169,13 +169,18 @@ fn resolve_binary<'a>(
             None => (remaining, None),
         };
 
-        // (c) Binary search child_nodes for this segment
+        // (c) When on the final segment, check exact_match_entries on the current node first
+        if rest.is_none() && check_exact(data, &node, segment, &mut best) {
+            break;
+        }
+
+        // (d) Binary search child_nodes for this segment
         if let Some(child_off) = find_child(data, &node, segment) {
             node_off = child_off;
             match rest {
                 Some(r) => remaining = r,
                 None => {
-                    // All segments consumed; check final node
+                    // All segments consumed; check final node's own context
                     let final_node = read_node(data, node_off)?;
 
                     if final_node.property_entry != 0 {
@@ -184,9 +189,6 @@ fn resolve_binary<'a>(
                             best = Some(entry.context_index);
                         }
                     }
-
-                    // (d) Check exact_match_entries at the final child
-                    check_exact(data, &final_node, segment, &mut best);
 
                     break;
                 }
@@ -224,9 +226,9 @@ fn check_prefixes(data: &[u8], node: &Node, remaining: &str, best: &mut Option<u
     }
 }
 
-fn check_exact(data: &[u8], node: &Node, segment: &str, best: &mut Option<u32>) {
+fn check_exact(data: &[u8], node: &Node, segment: &str, best: &mut Option<u32>) -> bool {
     if node.num_exact == 0 {
-        return;
+        return false;
     }
 
     let count = node.num_exact;
@@ -237,27 +239,29 @@ fn check_exact(data: &[u8], node: &Node, segment: &str, best: &mut Option<u32>) 
         let mid = lo + (hi - lo) / 2;
         let entry_off = match array_offset(data, node.exact_entries_off, mid) {
             Some(o) => o as usize,
-            None => return,
+            None => return false,
         };
         let entry = match read_entry(data, entry_off) {
             Some(e) => e,
-            None => return,
+            None => return false,
         };
         let name = match entry_name(data, &entry) {
             Some(n) => n,
-            None => return,
+            None => return false,
         };
         match segment.cmp(name) {
             std::cmp::Ordering::Equal => {
                 if entry.context_index != NO_CONTEXT {
                     *best = Some(entry.context_index);
+                    return true;
                 }
-                return;
+                return false;
             }
             std::cmp::Ordering::Less => hi = mid,
             std::cmp::Ordering::Greater => lo = mid + 1,
         }
     }
+    false
 }
 
 fn find_child(data: &[u8], node: &Node, segment: &str) -> Option<usize> {
@@ -585,6 +589,81 @@ mod tests {
         let header = parse_header(&data).unwrap();
         let result = resolve_binary(&data, header.contexts_off, header.root_off, "ro.build.type");
         assert_eq!(result, Some("u:object_r:build_prop:s0"));
+    }
+
+    #[test]
+    fn binary_resolve_exact_match_distinct_context() {
+        let mut b = BlobBuilder::new();
+        for _ in 0..6 {
+            b.write_u32(0);
+        }
+        let ctx_default_off = b.write_str("u:object_r:default_prop:s0");
+        b.align4();
+        let ctx_odm_off = b.write_str("u:object_r:build_odm_prop:s0");
+        b.align4();
+
+        let contexts_array_off = b.pos();
+        b.write_u32(2);
+        b.write_u32(ctx_default_off);
+        b.write_u32(ctx_odm_off);
+
+        let name_ro_off = b.write_str("ro");
+        b.align4();
+        let name_name_off = b.write_str("name");
+        b.align4();
+
+        // "ro" node has default_prop (0), exact_match "name" has build_odm_prop (1) and no child node
+        let entry_ro_off = b.pos();
+        b.write_u32(name_ro_off);
+        b.write_u32(2);
+        b.write_u32(0);
+        b.write_u32(0);
+
+        let entry_name_off = b.pos();
+        b.write_u32(name_name_off);
+        b.write_u32(4);
+        b.write_u32(1);
+        b.write_u32(0);
+
+        let exact_array_off = b.pos();
+        b.write_u32(entry_name_off);
+
+        let root_children_off = b.pos();
+        let ro_placeholder = b.pos();
+        b.write_u32(0);
+
+        let ro_node_off = b.pos();
+        b.write_u32(entry_ro_off);
+        b.write_u32(0);
+        b.write_u32(0);
+        b.write_u32(0);
+        b.write_u32(0);
+        b.write_u32(1);
+        b.write_u32(exact_array_off);
+
+        let root_off = b.pos();
+        b.write_u32(0);
+        b.write_u32(1);
+        b.write_u32(root_children_off);
+        b.write_u32(0);
+        b.write_u32(0);
+        b.write_u32(0);
+        b.write_u32(0);
+
+        b.buf[ro_placeholder as usize..ro_placeholder as usize + 4]
+            .copy_from_slice(&ro_node_off.to_le_bytes());
+
+        let total = b.buf.len() as u32;
+        for (i, val) in [1u32, 1, total, contexts_array_off, 0, root_off]
+            .iter()
+            .enumerate()
+        {
+            b.buf[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        let header = parse_header(&b.buf).unwrap();
+        let result = resolve_binary(&b.buf, header.contexts_off, header.root_off, "ro.name");
+        assert_eq!(result, Some("u:object_r:build_odm_prop:s0"));
     }
 
     #[test]
