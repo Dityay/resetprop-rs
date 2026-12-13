@@ -531,11 +531,11 @@ impl PropSystem {
     fn find_writable(&self, name: &str) -> Option<(usize, &PropArea)> {
         if let Some(ref ctx) = self.context {
             if let Some(filename) = ctx.resolve(name) {
-                if let Some(&idx) = self.area_by_name.get(filename) {
-                    if self.areas[idx].1.writable() {
-                        return Some((idx, &self.areas[idx].1));
-                    }
-                }
+                // Canonical area is known: never silently pollute an unrelated area
+                // (such as areas[0]) that bionic getprop will never consult.
+                return self.area_by_name.get(filename).and_then(|&idx| {
+                    self.areas[idx].1.writable().then_some((idx, &self.areas[idx].1))
+                });
             }
         }
         for (i, (_, area)) in self.areas.iter().enumerate() {
@@ -544,6 +544,22 @@ impl PropSystem {
             }
         }
         None
+    }
+
+    fn find_write_target(&self, name: &str) -> Option<(usize, &PropArea)> {
+        if let Some(ref ctx) = self.context {
+            if let Some(filename) = ctx.resolve(name) {
+                return self.area_by_name.get(filename).and_then(|&idx| {
+                    self.areas[idx].1.writable().then_some((idx, &self.areas[idx].1))
+                });
+            }
+        }
+        if let Some((idx, area)) = self.find_area(name) {
+            if area.writable() {
+                return Some((idx, area));
+            }
+        }
+        self.find_writable(name)
     }
 
     fn appcompat_write(&self, area_idx: usize, op: impl Fn(&PropArea)) {
@@ -564,15 +580,7 @@ impl PropSystem {
     }
 
     pub fn set(&self, name: &str, value: &str) -> Result<()> {
-        if let Some((idx, area)) = self.find_area(name) {
-            area.set(name, value)?;
-            self.appcompat_write(idx, |m| {
-                let _ = m.set(name, value);
-            });
-            self.notify();
-            return Ok(());
-        }
-        if let Some((idx, area)) = self.find_writable(name) {
+        if let Some((idx, area)) = self.find_write_target(name) {
             area.set(name, value)?;
             self.appcompat_write(idx, |m| {
                 let _ = m.set(name, value);
@@ -587,15 +595,7 @@ impl PropSystem {
     }
 
     pub fn set_init(&self, name: &str, value: &str) -> Result<()> {
-        if let Some((idx, area)) = self.find_area(name) {
-            area.set_init(name, value)?;
-            self.appcompat_write(idx, |m| {
-                let _ = m.set_init(name, value);
-            });
-            self.notify();
-            return Ok(());
-        }
-        if let Some((idx, area)) = self.find_writable(name) {
+        if let Some((idx, area)) = self.find_write_target(name) {
             area.set_init(name, value)?;
             self.appcompat_write(idx, |m| {
                 let _ = m.set_init(name, value);
@@ -610,14 +610,7 @@ impl PropSystem {
     }
 
     pub fn set_stealth(&self, name: &str, value: &str) -> Result<()> {
-        if let Some((idx, area)) = self.find_area(name) {
-            area.set_stealth(name, value)?;
-            self.appcompat_write(idx, |m| {
-                let _ = m.set_stealth(name, value);
-            });
-            return Ok(());
-        }
-        if let Some((idx, area)) = self.find_writable(name) {
+        if let Some((idx, area)) = self.find_write_target(name) {
             area.set_stealth(name, value)?;
             self.appcompat_write(idx, |m| {
                 let _ = m.set_stealth(name, value);
@@ -631,14 +624,7 @@ impl PropSystem {
     }
 
     pub fn set_quiet(&self, name: &str, value: &str) -> Result<()> {
-        if let Some((idx, area)) = self.find_area(name) {
-            area.set_quiet(name, value)?;
-            self.appcompat_write(idx, |m| {
-                let _ = m.set_quiet(name, value);
-            });
-            return Ok(());
-        }
-        if let Some((idx, area)) = self.find_writable(name) {
+        if let Some((idx, area)) = self.find_write_target(name) {
             area.set_quiet(name, value)?;
             self.appcompat_write(idx, |m| {
                 let _ = m.set_quiet(name, value);
@@ -1090,4 +1076,25 @@ fn remove_seal_record(name: &str) -> bool {
     let before = guard.len();
     guard.retain(|r| !(r.name == name && r.tier == SealTier::Arena));
     guard.len() != before
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn set_refuses_fallback_when_canonical_area_is_missing() {
+        let mock = mock::MockArea::new();
+        let ctx = context::PropertyContext::from_text_entries(vec![(
+            "ro.vendor.oplus.".to_string(),
+            "u:object_r:vendor_oplus_prop:s0".to_string(),
+        )]);
+
+        let mut sys = PropSystem::open_dir(mock.dir()).unwrap();
+        sys.context = Some(ctx);
+
+        let err = sys.set("ro.vendor.oplus.camera.backCamSize", "180MP + 8MP");
+        assert!(matches!(err, Err(Error::PermissionDenied(_))));
+        assert!(sys.get("ro.vendor.oplus.camera.backCamSize").is_none());
+    }
 }

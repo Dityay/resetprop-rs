@@ -341,6 +341,13 @@ impl PropertyContext {
         Self::load_text()
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_text_entries(entries: Vec<(String, String)>) -> Self {
+        Self {
+            inner: Inner::Text { entries },
+        }
+    }
+
     fn load_binary(dir: &Path) -> Option<Self> {
         let path = dir.join("property_info");
         let data = std::fs::read(&path).ok()?;
